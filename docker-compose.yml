@@ -103,6 +103,41 @@ services:
       redpanda:
         condition: service_healthy
 
+  # Real-traffic run: `docker compose --profile live up -d --build`
+  # Feeds Wikimedia's public recent-changes stream through the gateway and verifies
+  # delivery continuously (see README, "Delivery verification").
+  wikimedia-bridge:
+    profiles: ['live']
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pulsestream-bridge
+    restart: unless-stopped
+    command: node dist/bridge/wikimedia.js
+    environment:
+      GATEWAY_URL: http://api-gateway:3000
+      API_KEY: ps_live_test_key_abc123xyz
+      CONTACT: ${BRIDGE_CONTACT:-https://github.com/harsharajkumar-273/pulsestream}
+    depends_on:
+      - api-gateway
+
+  gapcheck:
+    profiles: ['live']
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pulsestream-gapcheck
+    restart: unless-stopped
+    command: node dist/gapcheck.js
+    ports:
+      - '9101:9101'
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/pulsestream
+      METRICS_PORT: 9101
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # Ensures metrics.raw has 3 partitions (not Redpanda's auto-create default
   # of 1) so consumer replicas beyond 1 ever have a partition to own — this
   # is what makes keda-hpa.yaml's maxReplicaCount meaningful at all.

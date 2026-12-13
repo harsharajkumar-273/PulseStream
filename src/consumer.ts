@@ -95,8 +95,8 @@ const startConsumer = async () => {
 
               // SQL Batch Insertion with ON CONFLICT DO NOTHING (idempotency check)
               const inserted = await pgClient.query(
-                `INSERT INTO events (id, device_id, event_type, value, timestamp)
-                 VALUES ($1, $2, $3, $4, $5)
+                `INSERT INTO events (id, device_id, event_type, value, timestamp, source, seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (id) DO NOTHING
                  RETURNING id`,
                 [
@@ -105,6 +105,8 @@ const startConsumer = async () => {
                   event.eventType,
                   event.value,
                   event.timestamp,
+                  event.source ?? null,
+                  event.seq ?? null,
                 ]
               );
 

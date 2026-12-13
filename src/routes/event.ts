@@ -26,6 +26,8 @@ router.post(
         eventType: eventData.eventType,
         value: eventData.value,
         timestamp: eventData.timestamp,
+        source: eventData.source,
+        seq: eventData.seq,
         metadata: eventData.metadata,
       };
 
