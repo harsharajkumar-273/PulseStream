@@ -147,6 +147,8 @@ Progress and findings live in `gapcheck_*` tables, so it is incremental and rest
 
 [`src/bridge/wikimedia.ts`](src/bridge/wikimedia.ts) feeds it real traffic: it reads Wikimedia's public recent-changes stream, numbers changes per wiki, and posts them with retries (honouring `Retry-After`; deterministic idempotency keys). `docker compose --profile live up -d --build` starts the whole stack plus the bridge and the checker; read the verdict with `docker compose exec gapcheck node dist/gapcheck.js --once`.
 
+**Chaos run:** [`tests/chaos`](tests/chaos/chaos.test.mjs) (`npm run test:chaos`, CI workflow `chaos.yml`) sends numbered events from several sources through the API while the consumer, gateway, Postgres, Redis and the broker are killed, paused or restarted in turn, then asks the gap checker to judge: every source must be complete, with no loss, duplicate or reordering. It has been written but **not yet run** — see the workflow's first result.
+
 **Late retries:** events that carry `source`/`seq` may be up to 24 h old when they reach the gateway (untracked events keep the 5-minute clock check), so a broker outage doesn't turn into false "lost" events. Retries past 24 h are rejected and do show as gaps.
 
 **Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`; the bridge has not yet been run against the live stream, and no week-long run has been done.
