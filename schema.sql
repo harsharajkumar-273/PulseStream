@@ -24,6 +24,46 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Delivery-tracking columns (used by the gap checker, src/gapcheck.ts).
+-- A source numbers its events 1,2,3,... ; (source, seq) lets the checker prove
+-- every event arrived exactly once. ingest_order is the order rows were written.
+-- Nullable: events from clients that don't send a source/seq are simply not tracked.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS seq BIGINT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS ingest_order BIGSERIAL;
+CREATE INDEX IF NOT EXISTS idx_events_source_seq ON events (source, seq) WHERE source IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_ingest_order ON events (ingest_order);
+
+-- Gap checker state and findings.
+CREATE TABLE IF NOT EXISTS gapcheck_sources (
+    source TEXT PRIMARY KEY,
+    settled_through BIGINT NOT NULL DEFAULT 0, -- every seq <= this is present or declared lost
+    last_seq BIGINT NOT NULL DEFAULT 0,        -- seq of the last row seen in ingest order
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS gapcheck_meta (
+    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    order_through BIGINT NOT NULL DEFAULT 0    -- ingest_order already checked for dupes/order
+);
+INSERT INTO gapcheck_meta DEFAULT VALUES ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS gapcheck_gaps (
+    source TEXT NOT NULL,
+    from_seq BIGINT NOT NULL,
+    to_seq BIGINT NOT NULL,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,                   -- the missing events showed up late
+    lost_at TIMESTAMPTZ,                       -- still missing after the loss deadline
+    PRIMARY KEY (source, from_seq)
+);
+CREATE TABLE IF NOT EXISTS gapcheck_violations (
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('duplicate', 'out_of_order')),
+    source TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    detail TEXT,
+    seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Index for querying metrics by device and type
 CREATE INDEX IF NOT EXISTS idx_events_device_type ON events (device_id, event_type);
 -- Index for querying metrics by timestamp (useful for timeseries aggregation)

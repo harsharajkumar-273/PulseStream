@@ -10,8 +10,8 @@ A telemetry ingestion pipeline: devices POST events to an Express API, the API p
 
 | | |
 |---|---|
-| **Measured** | 419 req/s average, 93 ms p50 / 596 ms p99 ingestion acknowledgments (50 connections, 30 s, MacBook Air + Docker Desktop, 0 errors). An earlier run recorded 3,653 req/s / 11 ms p50 on other conditions and has not been reproduced |
-| **Also measured** | 30 s, 50-connection run through the API on a MacBook Air (Docker Desktop): 12,945 acknowledged events, all 12,945 in PostgreSQL (0 lost), 430 events/s durable, p50 180 ms / p99 854 ms from send to durable row, consumer fully drained 0.1 s after sending stopped. An earlier run on different conditions recorded 2,933 events/s with multi-second lag; it has not been reproduced — see [Benchmark](#benchmark) |
+| **Measured** | 419 req/s average, 93 ms p50 / 596 ms p99 ingestion acknowledgments (50 connections, 30 s, MacBook Air + Docker Desktop, 0 errors) |
+| **Also measured** | 30 s, 50-connection run through the API on a MacBook Air (Docker Desktop): 12,945 acknowledged events, all 12,945 in PostgreSQL (0 lost), 430 events/s durable, p50 180 ms / p99 854 ms from send to durable row, consumer fully drained 0.1 s after sending stopped — see [Benchmark](#benchmark) |
 | **Also measured** | One crash-injection run: 3,000 events total, produced directly to Kafka, with 3 `SIGKILL`s during that run (consumer, Postgres, consumer). Every broker-acknowledged event had a row in PostgreSQL after the drain. The broker was never killed. See [Correctness under failure](#correctness-under-failure) |
 | **Stack** | Express · KafkaJS · Redpanda · Redis · PostgreSQL · Prometheus/Grafana · Spark + Delta Lake (optional) |
 
@@ -72,7 +72,7 @@ End-to-end latency p50/p95/p99 (ms): 180 / 592 / 854
 
 **How to read these numbers.** Both scripts show the same thing from two sides: the API takes about 93 ms (p50) to answer `202` on this setup, so 50 connections can only push ~420 requests/s. The consumer kept pace with that (drain 0.1 s after sending stopped), so accepted rate and durable rate are both ~430 events/s and send-to-durable latency is p50 180 ms / p99 854 ms. The limit here is the API/Docker path on a laptop, not the consumer or Postgres, so ~430/s is a floor for this setup, not the pipeline's ceiling. The consumer's own ceiling was not measured.
 
-Earlier recorded runs reported 3,653 req/s with 11 ms p50 ACKs, and 2,933 events/s with p50 3.7 s / p99 10.3 s latency (computed over the send window only, drain not timed). Neither reproduced here; the environment they came from isn't recorded, so don't quote them or compare them to the numbers above.
+Only the numbers above are reproducible: they come from the scripts in `benchmarks/`, with the hardware and conditions stated. Figures from older, undocumented runs have been removed.
 
 ---
 
@@ -132,6 +132,22 @@ docker-compose up --build
 | Grafana | http://localhost:3002 |
 
 `src/simulator.ts` sends sample device traffic, including duplicate requests to show the idempotency check returning `409 Conflict`.
+
+---
+
+## Delivery verification (gap checker)
+
+Tests prove the guarantees once; the gap checker checks them continuously. A source numbers its events `1, 2, 3, …` (`source` + `seq` on `POST /v1/events`) **before** sending, and [`src/gapcheck.ts`](src/gapcheck.ts) reads only PostgreSQL and reports, per source:
+
+- **gap** — a number is missing while a later one has been durable for more than `GRACE_SECONDS` (30). Gaps that fill in are *resolved* (their age is the pipeline's real delivery lag); gaps still open after `LOST_AFTER_SECONDS` (900) are *lost* — a broken guarantee.
+- **duplicate** — the same `(source, seq)` stored under two event ids.
+- **out of order** — within a source, a row written after a row with a higher `seq`.
+
+Progress and findings live in `gapcheck_*` tables, so it is incremental and restartable. `npm run gapcheck -- --once` prints a JSON summary and exits 1 on any lost event, duplicate or ordering violation; without `--once` it loops every `INTERVAL_SECONDS` and, with `METRICS_PORT` set, serves Prometheus gauges.
+
+[`src/bridge/wikimedia.ts`](src/bridge/wikimedia.ts) feeds it real traffic: it reads Wikimedia's public recent-changes stream, numbers changes per wiki, and posts them with retries (honouring `Retry-After`; deterministic idempotency keys). `npm run bridge:wikimedia` and `npm run gapcheck` run side by side against the compose stack.
+
+**Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`; the bridge has not yet been run against the live stream, and no week-long run has been done.
 
 ---
 
