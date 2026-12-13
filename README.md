@@ -145,7 +145,9 @@ Tests prove the guarantees once; the gap checker checks them continuously. A sou
 
 Progress and findings live in `gapcheck_*` tables, so it is incremental and restartable. `npm run gapcheck -- --once` prints a JSON summary and exits 1 on any lost event, duplicate or ordering violation; without `--once` it loops every `INTERVAL_SECONDS` and, with `METRICS_PORT` set, serves Prometheus gauges.
 
-[`src/bridge/wikimedia.ts`](src/bridge/wikimedia.ts) feeds it real traffic: it reads Wikimedia's public recent-changes stream, numbers changes per wiki, and posts them with retries (honouring `Retry-After`; deterministic idempotency keys). `npm run bridge:wikimedia` and `npm run gapcheck` run side by side against the compose stack.
+[`src/bridge/wikimedia.ts`](src/bridge/wikimedia.ts) feeds it real traffic: it reads Wikimedia's public recent-changes stream, numbers changes per wiki, and posts them with retries (honouring `Retry-After`; deterministic idempotency keys). `docker compose --profile live up -d --build` starts the whole stack plus the bridge and the checker; read the verdict with `docker compose exec gapcheck node dist/gapcheck.js --once`.
+
+**Late retries:** events that carry `source`/`seq` may be up to 24 h old when they reach the gateway (untracked events keep the 5-minute clock check), so a broker outage doesn't turn into false "lost" events. Retries past 24 h are rejected and do show as gaps.
 
 **Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`; the bridge has not yet been run against the live stream, and no week-long run has been done.
 

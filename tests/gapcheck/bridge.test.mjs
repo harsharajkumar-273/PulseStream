@@ -24,3 +24,23 @@ describe("bridge helpers", () => {
     assert.deepEqual(out, [{ id: '[{"t":1}]', data: '{"a":1}' }, { id: '[{"t":1}]', data: "x\ny" }]);
   });
 });
+
+import { CreateEventSchema } from "../../src/schemas/event.ts";
+describe("gateway clock-drift window", () => {
+  const base = { deviceId: "6ba7b811-9dad-41d1-80b4-00c04fd430c8", eventType: "wiki_edit", value: 1 };
+  const ok = (e) => CreateEventSchema.safeParse(e).success;
+  const min = 60_000;
+  it("keeps 5 minutes for untracked events", () => {
+    assert.ok(ok({ ...base, timestamp: Date.now() - 4 * min }));
+    assert.ok(!ok({ ...base, timestamp: Date.now() - 6 * min }));
+  });
+  it("lets tracked events be retried for hours, but never from the future", () => {
+    assert.ok(ok({ ...base, source: "s", seq: 1, timestamp: Date.now() - 3 * 60 * min }));
+    assert.ok(!ok({ ...base, source: "s", seq: 1, timestamp: Date.now() - 25 * 60 * min }));
+    assert.ok(!ok({ ...base, source: "s", seq: 1, timestamp: Date.now() + 6 * min }));
+  });
+  it("requires source and seq together", () => {
+    assert.ok(!ok({ ...base, source: "s", timestamp: Date.now() }));
+    assert.ok(!ok({ ...base, seq: 1, timestamp: Date.now() }));
+  });
+});

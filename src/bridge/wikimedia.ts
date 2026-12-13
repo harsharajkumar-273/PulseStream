@@ -10,8 +10,8 @@
  *
  * Delivery: per-wiki in-order queues; a 429/5xx/network error is retried with the
  * same Idempotency-Key and body (derived from source+seq), honouring Retry-After.
- * Other 4xx responses -- including 400 once the 5-minute timestamp window has passed --
- * are permanent: the event is counted as rejected and shows up as a gap.
+ * Other 4xx responses (including 400 after the gateway's 24 h window for tracked
+ * events) are permanent: the event is counted as rejected and shows up as a gap.
  *
  * Env: GATEWAY_URL (http://localhost:3000)  API_KEY  STREAM_URL  MAX_QUEUED (50000)
  *      CONTACT (optional, appended to the User-Agent as Wikimedia asks of clients)
@@ -52,7 +52,8 @@ export function toEvent(change: WikiChange, runId: string, seq: number, now = Da
       deviceId: uuidV5(source),
       eventType: `wiki_${change.type}`.slice(0, 50),
       value: change.type === 'edit' || change.type === 'new' ? delta : 0,
-      // The gateway rejects timestamps >5 min from its clock; use receive time.
+      // Receive time. The gateway allows tracked (source+seq) events to be up to 24 h old,
+      // so retries across a long outage still get through with this same timestamp.
       timestamp: now,
       source,
       seq,
