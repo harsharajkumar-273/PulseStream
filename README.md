@@ -151,7 +151,9 @@ Progress and findings live in `gapcheck_*` tables, so it is incremental and rest
 
 **Late retries:** events that carry `source`/`seq` may be up to 24 h old when they reach the gateway (untracked events keep the 5-minute clock check), so a broker outage doesn't turn into false "lost" events. Retries past 24 h are rejected and do show as gaps.
 
-**Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`; the bridge has not yet been run against the live stream, and no week-long run has been done.
+**Live run (one):** about 1 h 20 min of real Wikimedia recent-changes edits through the full stack on a MacBook Air (Docker Desktop, `docker compose --profile live`), ~30 events/s. At the end the checker reported 145,134 stored events from 205 wikis with 0 lost, 0 duplicated and 0 out of order, and no gap ever opened. The bridge's counters at the same moment: 145,005 read, 144,820 sent, 185 still in flight, 249 retries (all later acknowledged), 0 rejected, 0 dropped. The stream connection was closed once by the server during the run and the bridge reconnected. This is a single short run on a laptop, not a long soak, and because no event arrived late the run says nothing about delivery delay; failure behaviour is covered by the chaos run above.
+
+**Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`.
 
 ---
 
