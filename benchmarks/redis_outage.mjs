@@ -21,7 +21,7 @@
  */
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { GATEWAY, API_KEY, C, psql, waitForGateway, waitForDrain, uuid, sleep } from "../tests/integration/helpers.mjs";
+import { GATEWAY, API_KEY, C, psql, redisCli, waitFor, waitForGateway, waitForDrain, uuid, sleep } from "../tests/integration/helpers.mjs";
 
 const arg = (n, d) => {
   const i = process.argv.indexOf(`--${n}`);
@@ -159,6 +159,14 @@ async function main() {
   const rowsBySeq = psql(`SELECT count(*) - count(DISTINCT seq) FROM events WHERE source = '${SOURCE}'`);
   const retryAcceptedDuringOutage = records.filter((r) => r.retry && r.phase === "outage" && r.status === 202).length;
 
+  // The gateway's dashboard feed listens on a Redis pub/sub channel. After the outage the
+  // subscription must be back, and the gateway process must still be alive.
+  const gatewayAliveAtEnd = await fetch(`${GATEWAY}/health`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok, () => false);
+  const dashboardSubscriptionRestored = await waitFor(
+    () => Number(redisCli("PUBSUB", "NUMSUB", "events:stream").split("\n")[1]) >= 1,
+    { timeout: 20_000, interval: 500, what: "dashboard subscription on events:stream" }
+  ).then(() => true, () => false);
+
   const first = records.filter((r) => !r.retry);
   const byPhase = Object.fromEntries(["baseline", "outage", "recovery"].map((p) => [p, summarize(first.filter((r) => r.phase === p))]));
   const afterRestore = first.filter((r) => r.t >= (tBack ?? Infinity) && r.status === 202).sort((a, b) => a.t - b.t)[0];
@@ -170,6 +178,8 @@ async function main() {
     longestFailureWindowMs: longestFailureMs(records),
     firstAcceptedAfterRestoreMs: afterRestore && tBack != null ? Math.round(afterRestore.t - tBack) : null,
     retriesAcceptedDuringOutage: retryAcceptedDuringOutage,
+    gatewayAliveAtEnd,
+    dashboardSubscriptionRestored,
     correctness: {
       firstAttempts: sentKeys.size,
       acknowledgedEvents: acked.size,
@@ -189,8 +199,9 @@ async function main() {
   console.log(`first accepted request after Redis came back: ${result.firstAcceptedAfterRestoreMs} ms`);
   console.log(`retries accepted during the outage (duplicate publishes the consumer must absorb): ${retryAcceptedDuringOutage}`);
   console.log(`acknowledged ${acked.size}, stored ${stored.length}, acknowledged-but-not-stored ${lost.length}, duplicate rows ${rowsBySeq}`);
+  console.log(`gateway alive at end: ${gatewayAliveAtEnd}; dashboard subscription restored: ${dashboardSubscriptionRestored}`);
   if (OUT) writeFileSync(OUT, JSON.stringify(result, null, 2));
-  process.exit(lost.length === 0 && Number(rowsBySeq) === 0 ? 0 : 1);
+  process.exit(lost.length === 0 && Number(rowsBySeq) === 0 && gatewayAliveAtEnd && dashboardSubscriptionRestored ? 0 : 1);
 }
 
 main().catch((e) => {

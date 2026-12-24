@@ -2,7 +2,7 @@
 
 **Question.** If Redis dies, does the gateway keep accepting events?
 
-**Answer.** On `main` (`bbf64f0`), no: for the whole 30 s outage almost every request failed (0.2-6.7 % accepted). With the fail-open change (`b7e2c52`), every request was accepted in all 6 runs, and every acknowledged event was stored exactly once. Setup, caveats and one crash of the old gateway (cause found since; the build measured here does not include the fix) are below; read them before quoting the numbers.
+**Answer.** On `main` (`bbf64f0`), no: for the whole 30 s outage almost every request failed (0.2-6.7 % accepted). With the fail-open change (`b7e2c52`), every request was accepted in all 6 runs, and every acknowledged event was stored exactly once. Setup, caveats and one crash of the old gateway (cause found since; the build measured here does not include the fix) are below; read them before quoting the numbers. A second set of runs on a build with both the fail-open change and the crash fix (`d1be912`) is in [Re-run with both fixes combined](#re-run-with-both-fixes-combined).
 
 ## What was measured
 
@@ -41,6 +41,24 @@ Per-phase tables (baseline / outage / recovery, with p50/p95/p99) are in the JSO
 - **An event the client was told had failed was stored.** In `main` pause run 2, 1,353 rows were stored for 1,352 acknowledged events. That is consistent with the bug in `routes/event.ts` where the dashboard publish to Redis runs after the Kafka write and can turn an accepted event into a 5xx. I did not trace this particular event, so treat it as consistent with that bug, not proof of it.
 - **Latency cost of a hung Redis (pause mode).** Fail-open p99 during the outage is about 2,000 ms, not milliseconds. Requests already in flight when Redis hangs each wait out the 2 s command timeout before the breaker opens; after that they skip Redis. A lower `commandTimeout` would shrink this, at the price of more false positives on a slow-but-alive Redis. I haven't changed it. With a stopped (not hung) Redis there is no such cost: p99 4.5-5.6 ms.
 
+## Re-run with both fixes combined
+
+After finding the cause of the gateway crash (see the last caveat), I merged the fail-open change (`b7e2c52`) and the re-subscribe fix (branch `fix/gateway-crash-on-redis-resubscribe`) into one build (`d1be912`) and ran the same harness again, 3 runs per mode, same parameters, same VM and setup. The harness gained two checks: that the gateway process is still alive at the end, and that its dashboard subscription (`PUBSUB NUMSUB events:stream`) is back after Redis returns. Raw data: [`results/redis-outage-combined/`](results/redis-outage-combined/).
+
+| Redis fault | Run | Outage: accepted % | Outage: p99 ms | Longest failure run ms | Recovery: accepted % | Acknowledged | Stored | Ack'd but not stored | Duplicate rows | Gateway alive at end | Dashboard subscription restored | Retries absorbed |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|---|--:|
+| stop | 1 | 100 | 11.8 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+| stop | 2 | 100 | 4.8 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+| stop | 3 | 100 | 4.5 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+| pause | 1 | 100 | 2002.9 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+| pause | 2 | 100 | 2002.9 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+| pause | 3 | 100 | 2003.4 | 0 | 100 | 2750 | 2750 | 0 | 0 | yes | yes | 150 |
+
+- **Same availability as before.** 100 % accepted through every outage, no failure run, no acknowledged event lost or duplicated, 150 retries per run absorbed by the consumer. The pause-mode p99 of about 2 s is the same cost described above.
+- **The gateway survived all 6 runs and its dashboard subscription came back every time**, on a real Redis. That is a real-Redis check that the re-subscribe change works (the subscription is restored by our own `ready` handler, since ioredis' automatic re-subscribe is now off).
+- **Rapid cycling, no load:** 8 stop/start cycles (3 s down) and 8 pause/unpause cycles (5 s paused). After every one of the 16, the gateway was up and the subscription was restored ([`rapid-cycles.txt`](results/redis-outage-combined/rapid-cycles.txt)).
+- **What this does not show.** The original crash happened once in about 10 runs of the old code and I could not trigger it again on real Redis even on the old build (7 attempts). So these crash-free runs cannot show that the fix changes how often it happens in practice. The evidence that the fix closes the hole is the deterministic reproduction against a fake Redis (it kills the old code and not the new), plus the real-Redis checks above showing the change causes no regression.
+
 ## Caveats
 
 - **Small and single-machine.** 3 runs per configuration (2 for `main` + pause: the old gateway process had crashed before the third could start; see the last caveat). One 4-vCPU / 15 GiB cloud VM, kernel 6.18, Node 22, Docker 29.9. Not a CI runner, not a soak test. Variation between runs of the same configuration is visible (e.g. `main` stop runs 1 vs 2-3), so don't read more precision into the numbers than that.
@@ -48,7 +66,7 @@ Per-phase tables (baseline / outage / recovery, with p50/p95/p99) are in the JSO
 - **Measures first-attempt availability.** A client that retries until it succeeds would eventually get its events through on `main` too (the chaos test shows this). So `main` loses time and requests, not acknowledged data. The cost is the outage window itself.
 - **Load is far below capacity** (50 req/s, ~3 ms baseline latency). This says nothing about behaviour near saturation, or about Postgres load when the auth cache is gone: with Redis down, only the 30 s in-process cache stands between each new API key and a Postgres lookup.
 - **Only Redis was faulted.** The consumer, Postgres and the broker were not killed here; the chaos test covers those.
-- **Gateway crash on a stalled Redis re-subscribe (found after the runs; fix not in the builds measured here).** After its third stop-mode run, the `main` gateway process exited on an uncaught `Command timed out` error from ioredis, right after Redis reconnected. Cause: when the dashboard's subscriber reconnects, ioredis re-issues `SUBSCRIBE` itself (`autoResubscribe`, `ioredis/built/redis/event_handler.js:264`) with no callback and no `.catch`, and `src/config/redis.ts` sets `commandTimeout: 2000`. If that command gets no answer within 2 s, it rejects unhandled and Node exits. This was established by reading the ioredis source and by a deterministic reproduction against a fake Redis that drops its connections and then ignores `SUBSCRIBE`: the process exits with code 1 and the same `Command.js:195` error. What was **not** established is why the real Redis container did not answer in time in that one run (a plausible but unconfirmed explanation is that Docker's published port accepts connections slightly before Redis is serving after `docker start`); I never saw the real crash and the fix together. The crash happened once in about 10 runs of the old code and did not recur in 7 attempts with call-site tracking enabled. A fix is on branch `fix/gateway-crash-on-redis-resubscribe` (not merged at the time of writing). **The fail-open build measured here (`b7e2c52`) does not contain that fix, so it has the same exposure.** Its 6 crash-free runs are not evidence that it is safe.
+- **Gateway crash on a stalled Redis re-subscribe (found after the first set of runs).** After its third stop-mode run, the `main` gateway process exited on an uncaught `Command timed out` error from ioredis, right after Redis reconnected. Cause: when the dashboard's subscriber reconnects, ioredis re-issues `SUBSCRIBE` itself (`autoResubscribe`, `ioredis/built/redis/event_handler.js:264`) with no callback and no `.catch`, and `src/config/redis.ts` sets `commandTimeout: 2000`. If that command gets no answer within 2 s, it rejects unhandled and Node exits. This was established by reading the ioredis source and by a deterministic reproduction against a fake Redis that drops its connections and then ignores `SUBSCRIBE`: the old code exits with code 1 and the same `Command.js:195` error, the fixed code survives and recovers its subscription. What was **not** established is why the real Redis container did not answer in time in that one run (a plausible but unconfirmed explanation is that Docker's published port accepts connections slightly before Redis is serving after `docker start`). The first set of runs (`bbf64f0`, `b7e2c52`) does not include the fix. The combined build (`d1be912`) does, and ran 6 full runs and 16 rapid cycles without a crash, which is consistent with the fix but, given that the crash was never reproduced on real Redis, is not proof of it. The fix is on branch `fix/gateway-crash-on-redis-resubscribe` (not merged at the time of writing).
 
 ## Reproduce
 
@@ -59,4 +77,4 @@ node benchmarks/redis_outage.mjs --label "my run" --mode stop  --out result.json
 node benchmarks/redis_outage.mjs --label "my run" --mode pause --out result.json
 ```
 
-Defaults: 50 req/s, 10 s baseline, 30 s outage, 15 s recovery, one retry per 10 events. The script exits non-zero if any acknowledged event is missing or duplicated. To get the "before" numbers, run it against a gateway built from `bbf64f0`.
+Defaults: 50 req/s, 10 s baseline, 30 s outage, 15 s recovery, one retry per 10 events. The script exits non-zero if any acknowledged event is missing or duplicated, or if the gateway is dead or its dashboard subscription is not back at the end. To get the "before" numbers, run it against a gateway built from `bbf64f0`.
