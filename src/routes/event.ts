@@ -5,6 +5,7 @@ import { authenticate } from '../middleware/auth.js';
 import { enforceIdempotency } from '../middleware/idempotency.js';
 import redis from '../config/redis.js';
 import { producer } from '../config/kafka.js';
+import { tryRedis } from '../lib/failOpenRedis.js';
 
 const router = Router();
 const KAFKA_TOPIC = 'metrics.raw';
@@ -43,8 +44,10 @@ router.post(
         ],
       });
 
-      // 2. Publish to Redis Pub/Sub for real-time WebSocket dashboard streaming
-      await redis.publish('events:stream', JSON.stringify(payload));
+      // 2. Publish to Redis Pub/Sub for the real-time dashboard. Best effort and not
+      // awaited: the event is already in Kafka, so a Redis failure here must not turn
+      // an accepted event into an error response.
+      void tryRedis(() => redis.publish('events:stream', JSON.stringify(payload)));
 
       // Return 202 Accepted (Processing is asynchronous)
       res.status(202).json({

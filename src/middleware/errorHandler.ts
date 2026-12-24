@@ -9,7 +9,11 @@ export const errorHandler = (
 ): void => {
   // ioredis command timeouts mean Redis is unreachable: report unavailability, not a bug.
   const redisDown = typeof err.message === 'string' && err.message.includes('Command timed out');
-  const statusCode = redisDown ? 503 : err.status || err.statusCode || 500;
+  // KafkaJS errors carry no HTTP status. A broker we cannot reach means the event was
+  // NOT accepted: tell the client to retry rather than report a server bug.
+  const brokerDown = typeof err.name === 'string' && err.name.startsWith('KafkaJS');
+  const statusCode = redisDown || brokerDown ? 503 : err.status || err.statusCode || 500;
+  if (brokerDown) res.setHeader('Retry-After', '5');
   const isProd = env.NODE_ENV === 'production';
 
   // Log the error (we can update this later to structured JSON logging)

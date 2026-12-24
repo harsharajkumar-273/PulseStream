@@ -5,8 +5,8 @@ import { env } from './env.js';
 const redis = new Redis(env.REDIS_URL, {
   maxRetriesPerRequest: null, // Critical for robust connection retries
   // With the offline queue and no retry cap, commands issued during an outage
-  // would wait forever and hang the HTTP request. Bound them so the gateway
-  // fails fast (503) before anything is published.
+  // would wait forever. Bound them; request-path callers go through tryRedis()
+  // (src/lib/failOpenRedis.ts), which turns a failure into "continue without Redis".
   commandTimeout: 2000,
   retryStrategy(times: number) {
     const delay = Math.min(times * 100, 3000);
