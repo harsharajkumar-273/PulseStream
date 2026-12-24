@@ -31,7 +31,15 @@ CREATE TABLE IF NOT EXISTS events (
 ALTER TABLE events ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS seq BIGINT;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS ingest_order BIGSERIAL;
-CREATE INDEX IF NOT EXISTS idx_events_source_seq ON events (source, seq) WHERE source IS NOT NULL;
+-- Optional client-supplied key/value pairs, kept as sent.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS metadata JSONB;
+-- A numbered event is stored at most once, even if a client retries with a new
+-- Idempotency-Key. On an existing database this fails if duplicates are already
+-- stored; find them first with:
+--   SELECT source, seq, count(*) FROM events WHERE source IS NOT NULL
+--   GROUP BY source, seq HAVING count(*) > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_events_source_seq ON events (source, seq) WHERE source IS NOT NULL;
+DROP INDEX IF EXISTS idx_events_source_seq;
 CREATE INDEX IF NOT EXISTS idx_events_ingest_order ON events (ingest_order);
 
 -- Gap checker state and findings.

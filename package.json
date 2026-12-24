@@ -11,6 +11,7 @@
     "gapcheck": "tsx src/gapcheck.ts",
     "bridge:wikimedia": "tsx src/bridge/wikimedia.ts",
     "test:failopen": "node --import tsx --test --test-reporter=spec tests/failopen/failopen.test.mjs",
+    "test:dedup": "node --import tsx --test --test-reporter=spec tests/dedup/dedup.test.mjs",
     "test:gapcheck": "node --import tsx --test --test-reporter=spec tests/gapcheck/gapcheck.test.mjs tests/gapcheck/bridge.test.mjs",
     "test:chaos": "node --import tsx --test --test-reporter=spec tests/chaos/chaos.test.mjs"
   },
