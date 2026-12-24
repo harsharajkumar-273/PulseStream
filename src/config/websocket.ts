@@ -61,14 +61,27 @@ export const initWebSocketServer = (httpServer: HTTPServer): void => {
     });
   }, 30000); // Check every 30 seconds
 
-  // 2. Subscribe to Redis event stream channel
-  subRedis.subscribe(REDIS_CHANNEL, (err: unknown) => {
-    if (err) {
-      console.error(`❌ Failed to subscribe to Redis channel ${REDIS_CHANNEL}:`, err);
-      return;
-    }
-    console.log(`📥 Subscribed to Redis Pub/Sub channel: ${REDIS_CHANNEL}`);
-  });
+  // 2. Subscribe to the Redis event stream channel, and again after every reconnect.
+  // (ioredis' own auto-resubscribe is disabled in redis.ts because it cannot fail safely.)
+  // A failed attempt is logged and retried; it must never reject unhandled.
+  const RESUBSCRIBE_RETRY_MS = 2000;
+  let retryTimer: NodeJS.Timeout | null = null;
+  let closed = false;
+
+  const subscribeToStream = (): void => {
+    if (closed) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    subRedis
+      .subscribe(REDIS_CHANNEL)
+      .then(() => console.log(`📥 Subscribed to Redis Pub/Sub channel: ${REDIS_CHANNEL}`))
+      .catch((err: unknown) => {
+        console.error(`❌ Failed to subscribe to Redis channel ${REDIS_CHANNEL}, retrying:`, err);
+        if (!closed && !retryTimer) retryTimer = setTimeout(subscribeToStream, RESUBSCRIBE_RETRY_MS);
+      });
+  };
+  subRedis.on('ready', subscribeToStream);
+  if (subRedis.status === 'ready') subscribeToStream();
 
   // 3. Broadcast incoming Redis stream updates to all connected WS clients
   subRedis.on('message', (channel: string, message: string) => {
@@ -83,6 +96,9 @@ export const initWebSocketServer = (httpServer: HTTPServer): void => {
 
   // Cleanup on server shutdown
   wss.on('close', () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    subRedis.off('ready', subscribeToStream);
     clearInterval(heartbeatInterval);
     console.log('🛑 WebSocket Server stopped.');
   });
