@@ -11,7 +11,9 @@
  *                than GRACE_SECONDS. Gaps that fill in later are "resolved" (that is
  *                the pipeline's real delivery lag); gaps still open after
  *                LOST_AFTER_SECONDS are "lost" -- a broken delivery guarantee.
- *   duplicate    the same (source, seq) stored under two different event ids.
+ *   duplicate    the same (source, seq) stored under two different event ids. Schemas with
+ *                uq_events_source_seq cannot reach this state; it stays as a detector for
+ *                databases that have not applied the index.
  *   out_of_order within one source, a row was written after a row with a higher seq.
  *
  * Progress is stored in the database (gapcheck_* tables), so each pass only looks

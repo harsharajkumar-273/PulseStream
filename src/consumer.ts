@@ -3,6 +3,7 @@ import pg from 'pg';
 import { kafka } from './config/kafka.js';
 import db from './config/db.js';
 import client from 'prom-client';
+import { storeEvent } from './lib/storeEvent.js';
 
 const KAFKA_TOPIC = 'metrics.raw';
 const DLQ_TOPIC = 'metrics.dlq';
@@ -93,44 +94,10 @@ const startConsumer = async () => {
 
               const event = JSON.parse(rawValue);
 
-              // SQL Batch Insertion with ON CONFLICT DO NOTHING (idempotency check)
-              const inserted = await pgClient.query(
-                `INSERT INTO events (id, device_id, event_type, value, timestamp, source, seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (id) DO NOTHING
-                 RETURNING id`,
-                [
-                  event.id,
-                  event.deviceId,
-                  event.eventType,
-                  event.value,
-                  event.timestamp,
-                  event.source ?? null,
-                  event.seq ?? null,
-                ]
-              );
-
-              // An existing row is only a harmless redelivery if it holds the
-              // same payload. The gateway's payload fingerprint lives in Redis
-              // and can be gone (state loss, lock expiry), so a replay of the
-              // same key with different data can reach this point; keep the
-              // first payload and dead-letter the conflict instead of dropping it.
-              if (inserted.rowCount === 0) {
-                const { rows } = await pgClient.query(
-                  'SELECT device_id, event_type, value, timestamp FROM events WHERE id = $1',
-                  [event.id]
-                );
-                const row = rows[0];
-                if (
-                  row &&
-                  (String(row.device_id).toLowerCase() !== String(event.deviceId).toLowerCase() ||
-                    row.event_type !== event.eventType ||
-                    row.value !== event.value ||
-                    Number(row.timestamp) !== event.timestamp)
-                ) {
-                  throw new Error(`Idempotency conflict: event ${event.id} already stored with a different payload`);
-                }
-              }
+              // Postgres decides what is a duplicate (see src/lib/storeEvent.ts). A replay
+              // of the same event is a harmless redelivery; the same id or (source, seq)
+              // carrying different data throws and is dead-lettered, keeping the first row.
+              await storeEvent(pgClient, event);
 
               await pgClient.query(`RELEASE SAVEPOINT ${savepoint}`);
               outcomes.push({ status: 'stored', message });

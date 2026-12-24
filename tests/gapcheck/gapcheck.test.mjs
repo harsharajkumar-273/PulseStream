@@ -89,12 +89,24 @@ describe("gap checker", () => {
   });
 
   it("flags the same (source, seq) stored under two ids", async () => {
-    await putRange(S("t-dup"), 1, 10);
-    await put(S("t-dup"), 4);
-    await runPass(pool, OPTS);
-    assert.deepEqual(await viol(S("t-dup"), "duplicate"), [4]);
-    await runPass(pool, OPTS);
-    assert.deepEqual(await viol(S("t-dup"), "duplicate"), [4], "reported once, not every pass");
+    // schema.sql now forbids this state (unique index uq_events_source_seq), so build it on
+    // purpose: the checker must still catch it on a database that has not applied the index
+    // yet. This temporarily drops the index, so do not run it alongside tests/dedup against
+    // the same database (the two npm scripts use separate CI jobs).
+    await pool.query("DROP INDEX IF EXISTS uq_events_source_seq");
+    try {
+      await putRange(S("t-dup"), 1, 10);
+      await put(S("t-dup"), 4);
+      await runPass(pool, OPTS);
+      assert.deepEqual(await viol(S("t-dup"), "duplicate"), [4]);
+      await runPass(pool, OPTS);
+      assert.deepEqual(await viol(S("t-dup"), "duplicate"), [4], "reported once, not every pass");
+    } finally {
+      await pool.query("DELETE FROM events WHERE source = $1", [S("t-dup")]);
+      await pool.query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_events_source_seq ON events (source, seq) WHERE source IS NOT NULL"
+      );
+    }
   });
 
   it("flags out-of-order writes within a source but not across sources", async () => {
