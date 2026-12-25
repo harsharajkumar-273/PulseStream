@@ -1,0 +1,24 @@
+name: Fail-open (Redis down)
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'tests/failopen/**', 'package*.json', '.github/workflows/failopen.yml']
+  pull_request:
+    paths: ['src/**', 'tests/failopen/**', 'package*.json', '.github/workflows/failopen.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run test:failopen

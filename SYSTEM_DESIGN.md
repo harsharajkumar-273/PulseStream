@@ -7,7 +7,7 @@ This document provides a detailed breakdown of the architectural decisions, data
 ## 1. Technical Stack Primitives
 
 *   **API Gateway Node Runtime:** Node.js (v20+ / TypeScript) using Express for routing and Zod for edge-level validation contracts.
-*   **State Store & Caching:** Redis (v7+) used as a sub-millisecond key-value registry for API Key metadata caching, rate-limit buckets, and atomic idempotency locks.
+*   **State Store & Caching:** Redis (v7+) used as a sub-millisecond key-value registry for API Key metadata caching and best-effort idempotency locks. It is an accelerator, not a source of truth: the gateway keeps working when Redis is down. (Rate limiting is not implemented yet.)
 *   **Message Broker (Event Bus):** Redpanda (Kafka v3 API compatible) configured with log-structured partition brokers.
 *   **Worker Ingestion Engine:** Node.js consumer utilizing the `kafkajs` engine for batch consumption, thread heartbeats, and transactional SQL flushing.
 *   **Cold Database Store:** PostgreSQL (v15+) optimized for structured, indexed metrics storage with database-level primary keys enforcing deduplication.
@@ -96,6 +96,6 @@ The consumer daemon reads messages from Redpanda. To scale throughput, it uses b
 
 | Failure Scenario | Impact | System Fallback Mode |
 |---|---|---|
-| **Redis Crash** | Gate-keeping (auth cache, idempotency) goes offline. | **Circuit Breaker Activates:** The gateway bypasses Redis. It validates API keys by querying PostgreSQL directly (utilizing a local, short-lived in-memory cache to prevent database DDOS). Idempotency checks are skipped at the gateway and safely handled by PostgreSQL unique constraints. |
+| **Redis Crash** | Auth cache, early duplicate rejection and the dashboard feed go offline. | **Fail open** (`src/lib/failOpenRedis.ts`): after one failed call the gateway skips Redis for 5 s, then probes with a single request. API keys are checked against a 30 s in-process cache, then PostgreSQL. The idempotency check is skipped (responses carry `X-Idempotency-Check: skipped-redis-unavailable`), so a retried event can be published twice; the consumer's `ON CONFLICT (id) DO NOTHING` stores it once. Lost with Redis: replay of the original response and the `422` for a key reused with a different payload. |
 | **PostgreSQL Outage** | Consumer worker cannot write events. | **Queue Buffering:** The Consumer transaction fails and rolls back. The worker stops committing offsets to Redpanda. Redpanda continues buffering the stream on disk. Once PostgreSQL recovers, the worker picks up from the last committed offset and catches up. **No data is lost.** |
-| **Redpanda Broker Partition Split** | Gateway cannot publish events. | **Local Backpressure:** Gateway connection buffers fill up. The gateway responds to clients with **HTTP 503 Service Unavailable**, forcing clients to buffer locally and retry with exponential backoff. |
+| **Redpanda Broker Unreachable** | Gateway cannot publish events. | The publish fails after KafkaJS retries and the gateway responds **HTTP 503** with `Retry-After: 5`; the event is not acknowledged, so the client must retry. |

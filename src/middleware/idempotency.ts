@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import redis from '../config/redis.js';
+import { tryRedis } from '../lib/failOpenRedis.js';
 
 const uuidSchema = z.string().uuid('Idempotency-Key must be a valid UUID v4');
 
@@ -49,14 +50,31 @@ export const enforceIdempotency = async (
   // Stored with the key so the same key can't silently carry a different payload.
   const fp = fingerprint(req.body);
 
+  // Fail open: with Redis unreachable we skip the early duplicate check and let the
+  // request through. A retried event may then be published twice, but the consumer's
+  // INSERT ... ON CONFLICT (id) DO NOTHING stores it once.
+  const failOpen = (): void => {
+    res.setHeader('X-Idempotency-Check', 'skipped-redis-unavailable');
+    next();
+  };
+
   try {
     // Attempt to acquire an execution lock with 10 seconds TTL
     // NX: Only set if the key does not exist
-    const lockAcquired = await redis.set(redisKey, `IN_PROGRESS:${fp}`, 'EX', 10, 'NX');
+    const lock = await tryRedis(() => redis.set(redisKey, `IN_PROGRESS:${fp}`, 'EX', 10, 'NX'));
+    if (!lock.ok) {
+      failOpen();
+      return;
+    }
 
-    if (!lockAcquired) {
+    if (!lock.value) {
       // Key exists! Fetch the status
-      const currentValue = await redis.get(redisKey);
+      const current = await tryRedis(() => redis.get(redisKey));
+      if (!current.ok) {
+        failOpen();
+        return;
+      }
+      const currentValue = current.value;
 
       // Formats: IN_PROGRESS:<fingerprint> | RESOLVED:<fingerprint>:<json>
       const [state, storedFp] = (currentValue ?? '').split(':', 2);
@@ -87,11 +105,9 @@ export const enforceIdempotency = async (
         return;
       }
 
-      // Fallback
-      res.status(500).json({
-        status: 'error',
-        message: 'Internal server state error regarding idempotency',
-      });
+      // The lock expired between the two calls (or the value is unreadable): let the
+      // request through rather than failing it; Postgres dedupes.
+      failOpen();
       return;
     }
 
@@ -105,17 +121,14 @@ export const enforceIdempotency = async (
           statusCode: res.statusCode,
           body,
         };
-        // Store resolved response in Redis with a 24-hour (86400 seconds) expiration
-        redis
-          .set(redisKey, `RESOLVED:${fp}:${JSON.stringify(responseData)}`, 'EX', 86400)
-          .catch((err: any) => {
-            console.error('❌ Failed to save response to idempotency cache:', err);
-          });
+        // Store resolved response in Redis with a 24-hour (86400 seconds) expiration.
+        // Best effort: tryRedis never throws, and a missed write only loses the replay.
+        void tryRedis(() =>
+          redis.set(redisKey, `RESOLVED:${fp}:${JSON.stringify(responseData)}`, 'EX', 86400)
+        );
       } else {
         // If it's a 5xx error, delete the lock so client can retry immediately
-        redis.del(redisKey).catch((err: any) => {
-          console.error('❌ Failed to release idempotency lock after 5xx error:', err);
-        });
+        void tryRedis(() => redis.del(redisKey));
       }
 
       return originalJson.call(this, body);

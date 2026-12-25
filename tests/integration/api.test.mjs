@@ -230,7 +230,7 @@ describe("API failure semantics", () => {
     assert.ok(dlqContents().filter((m) => m.id === badKey).length >= 1);
   });
 
-  it("Redis outage: requests fail fast and are never acknowledged; service recovers; replays are deduplicated", SLOW, async () => {
+  it("Redis outage: ingestion keeps working (fails open); a retry during the outage is stored once", SLOW, async () => {
     const ledger = new Ledger();
     const before = uuid();
     assert.equal((await ledger.submit(before, newEvent())).status, 202);
@@ -238,14 +238,17 @@ describe("API failure semantics", () => {
     stop(C.redis);
     const outageKey = uuid();
     const outageBody = newEvent();
-    const down = await postEvent(outageKey, outageBody, { timeoutMs: 15_000 });
-    assert.ok(down.status >= 500, `expected a 5xx while Redis is down, got ${down.status} (${down.error ?? ""})`);
-    assert.ok(down.ms < 10_000, `expected a fast failure, took ${down.ms}ms`);
+    // Auth falls back to Postgres and the idempotency check is skipped: the event is accepted.
+    const down = await ledger.submit(outageKey, outageBody, { timeoutMs: 15_000 });
+    assert.equal(down.status, 202, `expected 202 while Redis is down, got ${down.status} (${down.error ?? ""})`);
+    assert.ok(down.ms < 10_000, `expected a fast response, took ${down.ms}ms`);
+    // With the early duplicate check unavailable, the client's retry is published again;
+    // the consumer's ON CONFLICT DO NOTHING must absorb it.
+    assert.equal((await ledger.submit(outageKey, outageBody)).status, 202);
 
     start(C.redis);
-    // Client retries the same key until the gateway has recovered.
-    await waitFor(async () => (await ledger.submit(outageKey, outageBody)).status === 202, {
-      timeout: 60_000, interval: 1000, what: "gateway to recover after Redis restart",
+    await waitFor(async () => (await ledger.submit(uuid(), newEvent())).status === 202, {
+      timeout: 60_000, interval: 1000, what: "gateway to keep accepting after Redis restart",
     });
 
     // Redis lost all idempotency state: a replay of an already-acknowledged key

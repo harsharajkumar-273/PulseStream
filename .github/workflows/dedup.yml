@@ -1,0 +1,39 @@
+name: Postgres dedup
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'tests/dedup/**', 'schema.sql', 'package*.json', '.github/workflows/dedup.yml']
+  pull_request:
+    paths: ['src/**', 'tests/dedup/**', 'schema.sql', 'package*.json', '.github/workflows/dedup.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pulsestream
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/pulsestream
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - name: Apply schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
+      - name: Applying the schema twice must be a no-op
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
+      - run: npm run test:dedup
