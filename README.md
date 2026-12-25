@@ -47,7 +47,7 @@ PostgreSQL decides what is a duplicate; the gateway's Redis check is only an ear
 
 - **Two unique keys.** `events.id` (the client's `Idempotency-Key`) is the primary key, and `(source, seq)` has a unique partial index. A client that retries a numbered event with a *fresh* `Idempotency-Key` therefore still stores one row.
 - **Same event, harmless.** If the row that is already there holds the same event, the insert is a no-op (a redelivery or an identical retry).
-- **Different event, a conflict.** If the same `id`, or the same `(source, seq)`, arrives with different data, the first row is kept and the message goes to `metrics.dlq` with an `Idempotency conflict` or `Sequence conflict` error. Every field is compared (device, type, value, timestamp, source, seq, metadata), in SQL, so uuid case, floats and JSON key order are judged by Postgres.
+- **Different event, a conflict.** If the same `id`, or the same `(source, seq)`, arrives with different data, the first row is kept, the consumer logs an `Idempotency conflict` or `Sequence conflict` error, and the message goes to `metrics.dlq` (the DLQ message is the original event; the reason is only in the log). Every field is compared (device, type, value, timestamp, source, seq, metadata), in SQL, so uuid case, floats and JSON key order are judged by Postgres.
 - **`metadata`** is stored as JSONB. Before this change it was validated and published, then silently dropped.
 
 [`tests/dedup`](tests/dedup/dedup.test.mjs) covers all of this against a real Postgres, including eight consumers racing on the same `(source, seq)` (exactly one row is stored).
