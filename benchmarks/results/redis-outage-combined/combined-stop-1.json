@@ -1,0 +1,62 @@
+{
+  "label": "combined fixes, Redis stop, run 1",
+  "config": {
+    "rate": 50,
+    "baselineS": 10,
+    "outageS": 30,
+    "recoveryS": 15,
+    "mode": "stop",
+    "retryEvery": 10,
+    "timeoutMs": 5000
+  },
+  "phases": {
+    "baseline": {
+      "sent": 501,
+      "accepted": 501,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.6,
+      "p95ms": 3.5,
+      "p99ms": 5.2,
+      "maxMs": 12.2
+    },
+    "outage": {
+      "sent": 1500,
+      "accepted": 1500,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.1,
+      "p95ms": 3.3,
+      "p99ms": 11.8,
+      "maxMs": 2021.2
+    },
+    "recovery": {
+      "sent": 749,
+      "accepted": 749,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.1,
+      "p95ms": 4.5,
+      "p99ms": 19.7,
+      "maxMs": 29.3
+    }
+  },
+  "longestFailureWindowMs": 0,
+  "firstAcceptedAfterRestoreMs": 2,
+  "retriesAcceptedDuringOutage": 150,
+  "gatewayAliveAtEnd": true,
+  "dashboardSubscriptionRestored": true,
+  "correctness": {
+    "firstAttempts": 2750,
+    "acknowledgedEvents": 2750,
+    "storedRows": 2750,
+    "acknowledgedButNotStored": 0,
+    "duplicateRowsForSameSeq": 0
+  }
+}

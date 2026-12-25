@@ -1,6 +1,6 @@
 # PulseStream
 
-A telemetry ingestion pipeline: devices POST events to an Express API, the API publishes them to Redpanda (Kafka-compatible), and a batch consumer writes them to PostgreSQL. Idempotency keys, a dead-letter topic, Prometheus metrics, and an optional Spark stage for windowed aggregates.
+A telemetry ingestion pipeline: devices POST events to an Express API, the API publishes them to Redpanda (Kafka-compatible), and a batch consumer writes them to PostgreSQL. Deduplication is enforced in PostgreSQL, Redis only speeds up the gateway (it keeps accepting events when Redis is down), and there is a dead-letter topic, Prometheus metrics, a delivery gap checker, and an optional Spark stage for windowed aggregates.
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Redpanda](https://img.shields.io/badge/Redpanda-Kafka_API-E4405F?style=flat-square)](https://redpanda.com/)
@@ -22,7 +22,7 @@ A telemetry ingestion pipeline: devices POST events to an Express API, the API p
 ```mermaid
 flowchart LR
     Dev[Devices] -->|POST /v1/events<br/>x-api-key + Idempotency-Key| API[Express API]
-    API -->|SET NX lock| Redis[(Redis)]
+    API -.->|optional: auth cache,<br/>early duplicate check| Redis[(Redis)]
     API -->|publish, key = deviceId| Raw[[metrics.raw]]
     API -.->|202 Accepted| Dev
     Raw --> Con[Batch consumer]
@@ -32,12 +32,44 @@ flowchart LR
 ```
 
 1. **Ingest.** The API checks the API key, validates the body with Zod, and takes a best-effort Redis `SET NX` lock on the `Idempotency-Key` so a retried request usually isn't published twice. Redis is only an accelerator: if it is unreachable the gateway fails open (Postgres for auth, no early duplicate check) and the consumer's `ON CONFLICT` still stores each event once. It publishes to `metrics.raw` (3 partitions) keyed by `deviceId`, so each device's events stay ordered within one partition, then returns `202 Accepted`.
-2. **Persist.** The consumer reads batches and writes each batch inside one PostgreSQL transaction, with a `SAVEPOINT` per message so one bad record can't take its batch neighbors down with it. `ON CONFLICT (id) DO NOTHING` makes redelivered events harmless.
+2. **Persist.** The consumer reads batches and writes each batch inside one PostgreSQL transaction, with a `SAVEPOINT` per message so one bad record can't take its batch neighbors down with it. A unique `id` and a unique `(source, seq)` make redelivered events harmless, and an event that reuses either with *different* data is dead-lettered instead of silently dropped (see [Deduplication](#deduplication)).
 3. **Isolate failures.** A message that can't be parsed or inserted rolls back to its savepoint and goes to `metrics.dlq` instead of blocking its partition or poisoning the rest of the batch. A database-level failure (e.g. the connection itself drops) rolls back the whole batch and lets KafkaJS retry with exponential backoff — Kafka offsets and DLQ sends are only acted on *after* the batch's transaction durably commits, so a crash mid-batch can't advance past events that were never actually written.
 4. **Observe.** Both services expose Prometheus metrics (request counts, in-flight requests, processed and failed events, DB write duration). Grafana ships in the compose file.
 5. **Aggregate (optional).** `src/spark_processor.py` reads the topic with Spark Structured Streaming and writes windowed averages, minimums, maximums, and counts to Delta Lake.
 
 Design write-up: [`SYSTEM_DESIGN.md`](SYSTEM_DESIGN.md).
+
+---
+
+## Deduplication
+
+PostgreSQL decides what is a duplicate; the gateway's Redis check is only an early filter. The rules live in [`src/lib/storeEvent.ts`](src/lib/storeEvent.ts), which the consumer calls for every message:
+
+- **Two unique keys.** `events.id` (the client's `Idempotency-Key`) is the primary key, and `(source, seq)` has a unique partial index. A client that retries a numbered event with a *fresh* `Idempotency-Key` therefore still stores one row.
+- **Same event, harmless.** If the row that is already there holds the same event, the insert is a no-op (a redelivery or an identical retry).
+- **Different event, a conflict.** If the same `id`, or the same `(source, seq)`, arrives with different data, the first row is kept, the consumer logs an `Idempotency conflict` or `Sequence conflict` error, and the message goes to `metrics.dlq` (the DLQ message is the original event; the reason is only in the log). Every field is compared (device, type, value, timestamp, source, seq, metadata), in SQL, so uuid case, floats and JSON key order are judged by Postgres.
+- **`metadata`** is stored as JSONB. Before this change it was validated and published, then silently dropped.
+
+[`tests/dedup`](tests/dedup/dedup.test.mjs) covers all of this against a real Postgres, including eight consumers racing on the same `(source, seq)` (exactly one row is stored).
+
+**Existing databases:** re-run `schema.sql`. Creating the unique index fails if duplicate `(source, seq)` rows are already stored, so check first with the query in the file. `cluster/00-postgres.yaml` carries its own copy of the schema with the same change.
+
+---
+
+## When Redis is down
+
+Redis speeds the gateway up, but nothing depends on it for correctness. All Redis calls on the request path go through [`src/lib/failOpenRedis.ts`](src/lib/failOpenRedis.ts): after one failed call the gateway skips Redis for 5 s, then lets a single request probe for recovery, so when Redis hangs, the requests already in flight each wait out the 2 s command timeout once, and after that the cost is at most one slow probe request every 5 s.
+
+| What Redis does | While Redis is unreachable |
+|---|---|
+| API-key cache (5 min) | A 30 s in-process cache, then PostgreSQL |
+| Early duplicate rejection, and replaying the original response | Skipped. The response carries `X-Idempotency-Check: skipped-redis-unavailable`. A retried event can be published to Kafka twice; the consumer stores it once |
+| `422` for a key reused with a different payload | Not available at the gateway. The consumer dead-letters the conflict instead |
+| Dashboard feed (`events:stream` pub/sub) | Best effort. The websocket subscription is re-established when Redis returns |
+
+If publishing to Kafka fails (a KafkaJS error), the gateway returns `503` with `Retry-After: 5`: the event was **not** accepted, so the client must retry.
+
+Two bugs this replaced: a Redis outage used to return `503` for *all* ingestion, and when Redis came back ioredis' automatic re-subscribe (no error handler, plus the 2 s `commandTimeout`) could reject unhandled and exit the whole gateway process. The subscriber now re-subscribes itself on every reconnect and retries on failure. Tests: [`tests/failopen`](tests/failopen/failopen.test.mjs) and [`tests/redis-resubscribe`](tests/redis-resubscribe/resubscribe.test.mjs) need no Docker (the second uses a fake Redis), and the Redis-outage case in the API-level suite runs against the real stack.
 
 ---
 
@@ -113,7 +145,7 @@ For comparison, running the same test against the pre-fix code with a single mal
 
 `benchmarks/crash_test.js` produces straight onto Kafka. [`tests/integration/api.test.mjs`](tests/integration/api.test.mjs) goes through `POST /v1/events` and tracks acknowledged ids, persisted ids, payload correctness and DLQ contents (`npm run test:integration`, against the compose stack). It covers a valid-invalid-valid batch (the invalid event is a NUL byte in `eventType`, which passes Zod but not Postgres), repeated and concurrent idempotency keys, one key with different payloads (now an explicit `422`), consumer SIGKILL mid-transaction, a failure after COMMIT but before offsets advance, a Redis outage, and a request that outlives its idempotency lock.
 
-Against the fixed code all 11 pass. Against the pre-fix consumer the valid-invalid-valid test fails because the valid events are silently rolled back while their offsets advance; CI (`.github/workflows/integration.yml`) runs both and requires that exact result. Because the payload fingerprint lives only in Redis, a different-payload replay after Redis state loss or lock expiry is accepted by the gateway; the consumer then compares the stored row to the incoming event (every field: device, type, value, timestamp, source, seq and metadata), keeps the first, and dead-letters the conflict instead of silently dropping it. Postgres also enforces a unique `(source, seq)` index, so a client that retries a numbered event with a *fresh* `Idempotency-Key` still stores one row (an identical retry is absorbed; a different payload under that seq is dead-lettered). [`tests/dedup`](tests/dedup/dedup.test.mjs) covers this against a real Postgres (`npm run test:dedup`). `metadata` is now stored as JSONB; before, it was validated and then silently dropped. Existing databases need the new column and index: re-run `schema.sql`, after checking for duplicate `(source, seq)` rows (query in the file). Writing the suite also found and fixed three more bugs: the same idempotency key silently accepted a different payload, requests hung forever during a Redis outage, and a failed DLQ send left the consumer permanently stopped while `/health` still said UP.
+Against the fixed code all 11 pass. Against the pre-fix consumer the valid-invalid-valid test fails because the valid events are silently rolled back while their offsets advance; CI (`.github/workflows/integration.yml`) runs both and requires that exact result. Because the payload fingerprint lives only in Redis, a different-payload replay after Redis state loss, lock expiry or a Redis outage is accepted by the gateway; the consumer then catches it (see [Deduplication](#deduplication)). Writing the suite also found and fixed three more bugs: the same idempotency key silently accepted a different payload, requests hung forever during a Redis outage (since replaced by the fail-open behaviour above), and a failed DLQ send left the consumer permanently stopped while `/health` still said UP.
 
 ---
 
@@ -133,6 +165,19 @@ docker-compose up --build
 
 `src/simulator.ts` sends sample device traffic, including duplicate requests to show the idempotency check returning `409 Conflict`.
 
+### Running the tests
+
+| Command | Needs | Covers |
+|---|---|---|
+| `npm run test:failopen` | nothing | gateway behaviour with Redis unreachable (auth fallback, skipped duplicate check, circuit breaker, Kafka errors as `503`) |
+| `npm run test:resubscribe` | nothing (fake Redis) | the gateway survives a Redis that comes back but does not answer `SUBSCRIBE`, and recovers the subscription |
+| `npm run test:dedup` | PostgreSQL with `schema.sql` applied (`DATABASE_URL`) | the storage and conflict rules above |
+| `npm run test:gapcheck` | PostgreSQL with `schema.sql` applied (`DATABASE_URL`) | the gap checker and the Wikimedia bridge helpers |
+| `npm run test:integration` | the compose stack | API-level failure semantics |
+| `npm run test:chaos` | the compose stack | the chaos run described below |
+
+`test:dedup` and `test:gapcheck` must not run at the same time against one database: the gap checker's duplicate test temporarily drops the unique index to build the state it needs to detect. CI runs them as separate jobs.
+
 ---
 
 ## Delivery verification (gap checker)
@@ -140,20 +185,22 @@ docker-compose up --build
 Tests prove the guarantees once; the gap checker checks them continuously. A source numbers its events `1, 2, 3, …` (`source` + `seq` on `POST /v1/events`) **before** sending, and [`src/gapcheck.ts`](src/gapcheck.ts) reads only PostgreSQL and reports, per source:
 
 - **gap** — a number is missing while a later one has been durable for more than `GRACE_SECONDS` (30). Gaps that fill in are *resolved* (their age is the pipeline's real delivery lag); gaps still open after `LOST_AFTER_SECONDS` (900) are *lost* — a broken guarantee.
-- **duplicate** — the same `(source, seq)` stored under two event ids.
+- **duplicate** — the same `(source, seq)` stored under two event ids. A database with the unique `(source, seq)` index cannot reach this state; the check remains as a safety net for databases that have not applied the index yet.
 - **out of order** — within a source, a row written after a row with a higher `seq`.
 
 Progress and findings live in `gapcheck_*` tables, so it is incremental and restartable. `npm run gapcheck -- --once` prints a JSON summary and exits 1 on any lost event, duplicate or ordering violation; without `--once` it loops every `INTERVAL_SECONDS` and, with `METRICS_PORT` set, serves Prometheus gauges.
 
 [`src/bridge/wikimedia.ts`](src/bridge/wikimedia.ts) feeds it real traffic: it reads Wikimedia's public recent-changes stream, numbers changes per wiki, and posts them with retries (honouring `Retry-After`; deterministic idempotency keys). `docker compose --profile live up -d --build` starts the whole stack plus the bridge and the checker; read the verdict with `docker compose exec gapcheck node dist/gapcheck.js --once`.
 
+**Redis outage:** [`benchmarks/redis_outage.mjs`](benchmarks/redis_outage.mjs) sends 50 req/s at a fixed rate while Redis is stopped or paused for 30 s. On `main` the gateway accepted 0.2-6.7 % of requests during the outage; with the fail-open change and the re-subscribe fix it accepted 100 % in all 6 runs, with every acknowledged event stored exactly once, the gateway alive and its dashboard subscription restored afterwards. Three runs per configuration on one VM, with the gateway and consumer as host processes rather than containers, and the Postgres dedup change not included in the measured builds. The crash it found is only shown to be fixed by a fake-Redis test, not by a real-Redis reproduction. Full method, raw data and caveats: [`benchmarks/redis_outage_results.md`](benchmarks/redis_outage_results.md).
+
 **Chaos run:** [`tests/chaos`](tests/chaos/chaos.test.mjs) (`npm run test:chaos`, CI workflow `chaos.yml`) sends numbered events from several sources through the API while the consumer, gateway, Postgres, Redis and the broker are killed, paused or restarted in turn, then asks the gap checker to judge: every source must be complete, with no loss, duplicate or reordering. First CI run passed: 4,800 events from 4 sources, all six fault types injected (consumer `kill -9`, Postgres pause, Redis pause, broker restart, gateway `kill -9`, consumer pause), 16 client retries, 0 permanently rejected, 4,800 rows stored, 0 lost / duplicated / out of order, in 93 s. That is one run on a CI runner, not a soak test.
 
 **Late retries:** events that carry `source`/`seq` may be up to 24 h old when they reach the gateway (untracked events keep the 5-minute clock check), so a broker outage doesn't turn into false "lost" events. Retries past 24 h are rejected and do show as gaps.
 
-**Live run (one):** about 1 h 20 min of real Wikimedia recent-changes edits through the full stack on a MacBook Air (Docker Desktop, `docker compose --profile live`), ~30 events/s. At the end the checker reported 145,134 stored events from 205 wikis with 0 lost, 0 duplicated and 0 out of order, and no gap ever opened. The bridge's counters at the same moment: 145,005 read, 144,820 sent, 185 still in flight, 249 retries (all later acknowledged), 0 rejected, 0 dropped. The stream connection was closed once by the server during the run and the bridge reconnected. This is a single short run on a laptop, not a long soak, and because no event arrived late the run says nothing about delivery delay; failure behaviour is covered by the chaos run above.
+**Live run (one):** about 1 h 20 min of real Wikimedia recent-changes edits through the full stack on a MacBook Air (Docker Desktop, `docker compose --profile live`), ~30 events/s. At the end the checker reported 145,134 stored events from 205 wikis with 0 lost, 0 duplicated and 0 out of order, and no gap ever opened. The bridge's counters around the same time (taken separately, and they do not reconcile with the stored count, which exceeds the number read; this has not been traced): 145,005 read, 144,820 sent, 185 still in flight, 249 retries (all later acknowledged), 0 rejected, 0 dropped. The stream connection was closed once by the server during the run and the bridge reconnected. This is a single short run on a laptop, not a long soak, and because no event arrived late the run says nothing about delivery delay; failure behaviour is covered by the chaos run above.
 
-**Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns: re-apply the `ALTER TABLE`/`CREATE TABLE` statements in `schema.sql` (they are idempotent). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`.
+**Not covered:** events a source never numbered (e.g. Wikimedia dropping one before the bridge reads it), and the very last events of a source that stopped for good. Existing databases need the new columns and index: re-apply `schema.sql` (it is idempotent, but see [Deduplication](#deduplication) about checking for duplicate `(source, seq)` rows first). The checker's tests (`npm run test:gapcheck`) need a PostgreSQL via `DATABASE_URL`.
 
 ---
 
@@ -179,6 +226,11 @@ t=42s   lag/threshold ratio   0/100   desired=3  running_pods=3   (drained)
 ## Limitations
 
 - The benchmarks ran on one machine with everything in Docker. These are not production capacity numbers.
+- A `202` means the broker accepted the event, not that it is stored. The compose stack runs a single Redpanda node with relaxed fsync, so a broker crash can lose acknowledged events. There is no exactly-once delivery: events are stored at most once, and delivered at least once if the client retries.
+- While Redis is down, a retried event is published to Kafka again (and deduplicated by the consumer), and the gateway cannot replay the original response or return the `422` for a reused key.
+- A revoked API key can keep working for up to about 5.5 minutes: 5 minutes in the Redis cache, plus 30 s in the in-process cache it is copied into.
+- API keys are stored in plain text, and `schema.sql` seeds a development key. Do not use either as-is in production.
+- Rate limiting is not implemented.
 - `benchmarks/crash_test.js` and `benchmarks/e2e_benchmark.js` are targeted failure/latency checks, not a general automated test suite.
 - The KEDA cluster proof uses a local `kind` cluster with everything (Postgres, Redis, Redpanda, consumer) redeployed in-cluster for isolation, not the exact docker-compose stack — see [`cluster/README.md`](cluster/README.md) for how it differs.
 
