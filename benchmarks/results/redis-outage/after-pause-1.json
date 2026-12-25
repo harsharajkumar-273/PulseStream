@@ -1,0 +1,60 @@
+{
+  "label": "fail-open (this branch), Redis pause",
+  "config": {
+    "rate": 50,
+    "baselineS": 10,
+    "outageS": 30,
+    "recoveryS": 15,
+    "mode": "pause",
+    "retryEvery": 10,
+    "timeoutMs": 5000
+  },
+  "phases": {
+    "baseline": {
+      "sent": 501,
+      "accepted": 501,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.9,
+      "p95ms": 4.3,
+      "p99ms": 7.6,
+      "maxMs": 11.8
+    },
+    "outage": {
+      "sent": 1499,
+      "accepted": 1499,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.3,
+      "p95ms": 2002.7,
+      "p99ms": 2004.3,
+      "maxMs": 2016.9
+    },
+    "recovery": {
+      "sent": 750,
+      "accepted": 750,
+      "rejected5xx": 0,
+      "rejected4xx": 0,
+      "noAnswer": 0,
+      "acceptedPct": 100,
+      "p50ms": 2.7,
+      "p95ms": 3.8,
+      "p99ms": 11.3,
+      "maxMs": 44
+    }
+  },
+  "longestFailureWindowMs": 0,
+  "firstAcceptedAfterRestoreMs": 2,
+  "retriesAcceptedDuringOutage": 150,
+  "correctness": {
+    "firstAttempts": 2750,
+    "acknowledgedEvents": 2750,
+    "storedRows": 2750,
+    "acknowledgedButNotStored": 0,
+    "duplicateRowsForSameSeq": 0
+  }
+}
